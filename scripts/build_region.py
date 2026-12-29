@@ -1,43 +1,204 @@
-name: Build Regional Map Databases
+import json
+import os
+import re
+import sqlite3
+import sys
+import urllib.request
+from pathlib import Path
 
-on:
-  workflow_dispatch:
-  schedule:
-    - cron: "0 3 1 * *"
+import osmium
 
-permissions:
-  contents: write
 
-jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
+def parse_maxspeed(value: str):
+    if not value:
+        return None
+    s = value.strip().lower()
+    if s in ("none", "signals", "variable"):
+        return None
+    m = re.match(r"^(\d+)", s)
+    if not m:
+        return None
+    speed = int(m.group(1))
+    if "mph" in s:
+        speed = round(speed * 1.60934)
+    return speed if 5 <= speed <= 200 else None
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+class RoadHandler(osmium.SimpleHandler):
+    def __init__(self, conn: sqlite3.Connection):
+        super().__init__()
+        self.conn = conn
+        self.cur = conn.cursor()
+        self.batch_segments = []
+        self.batch_rtree = []
+        self.next_id = 1
+        self.allowed_highways = {
+            "motorway", "motorway_link",
+            "trunk", "trunk_link",
+            "primary", "primary_link",
+            "secondary", "secondary_link",
+            "tertiary", "tertiary_link",
+            "unclassified", "residential",
+            "living_street", "service", "road",
+        }
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install osmium
+    def way(self, w):
+        highway = w.tags.get("highway")
+        if not highway or highway not in self.allowed_highways:
+            return
+        maxspeed = parse_maxspeed(w.tags.get("maxspeed"))
+        if maxspeed is None:
+            return
 
-      - name: Build .db3 files and manifest.json
-        env:
-          RELEASE_TAG: latest
-        run: |
-          python scripts/build_region.py regions.json dist
+        nodes = list(w.nodes)
+        for i in range(len(nodes) - 1):
+            n1, n2 = nodes[i], nodes[i + 1]
+            if not (n1.location.valid() and n2.location.valid()):
+                continue
+            lat1, lon1 = n1.location.lat, n1.location.lon
+            lat2, lon2 = n2.location.lat, n2.location.lon
+            seg_id = self.next_id
+            self.next_id += 1
 
-      - name: Publish to GitHub Release (latest)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: "VSA Maps - Latest"
-          body: "Automated OpenStreetMap road speed-limit SQLite databases for VehicleSpeedAudit."
-          files: |
-            dist/*.db3
-            dist/manifest.json
+            self.batch_segments.append(
+                (seg_id, w.id, highway, maxspeed, lat1, lon1, lat2, lon2)
+            )
+            self.batch_rtree.append(
+                (seg_id, min(lat1, lat2), max(lat1, lat2), min(lon1, lon2), max(lon1, lon2))
+            )
+
+        if len(self.batch_segments) >= 10000:
+            self.flush()
+
+    def flush(self):
+        if not self.batch_segments:
+            return
+        self.cur.executemany(
+            """
+            INSERT INTO road_segments (id, osm_way_id, highway, maxspeed_kmh, lat1, lon1, lat2, lon2)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            self.batch_segments,
+        )
+        self.cur.executemany(
+            """
+            INSERT INTO road_rtree (id, min_lat, max_lat, min_lon, max_lon)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            self.batch_rtree,
+        )
+        self.batch_segments.clear()
+        self.batch_rtree.clear()
+
+
+def init_db(db_path: Path, region_id: str, region_name: str, pbf_url: str) -> sqlite3.Connection:
+    if db_path.exists():
+        db_path.unlink()
+    conn = sqlite3.connect(str(db_path))
+    cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode = OFF;")
+    cur.execute("PRAGMA synchronous = OFF;")
+    cur.execute(
+        """
+        CREATE TABLE road_segments (
+            id INTEGER PRIMARY KEY,
+            osm_way_id INTEGER NOT NULL,
+            highway TEXT,
+            maxspeed_kmh INTEGER,
+            lat1 REAL NOT NULL,
+            lon1 REAL NOT NULL,
+            lat2 REAL NOT NULL,
+            lon2 REAL NOT NULL
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE VIRTUAL TABLE road_rtree USING rtree(
+            id, min_lat, max_lat, min_lon, max_lon
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        );
+        """
+    )
+    cur.executemany(
+        "INSERT INTO metadata (key, value) VALUES (?, ?)",
+        [
+            ("region_id", region_id),
+            ("region_name", region_name),
+            ("source_url", pbf_url),
+        ],
+    )
+    conn.commit()
+    return conn
+
+
+def main():
+    if len(sys.argv) < 3:
+        print("Usage: python scripts/build_region.py regions.json dist")
+        sys.exit(1)
+
+    regions_file = Path(sys.argv[1])
+    out_dir = Path(sys.argv[2])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path("tmp_pbf")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    with open(regions_file, "r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    regions = config["regions"] if isinstance(config, dict) and "regions" in config else config
+    manifest_regions = []
+
+    for r in regions:
+        region_id = r["id"]
+        name = r.get("name", region_id)
+        pbf_url = r["pbf_url"]
+        pbf_path = tmp_dir / f"{region_id}.osm.pbf"
+        db_filename = f"{region_id}.db3"
+        db_path = out_dir / db_filename
+
+        print(f"Downloading {name} from {pbf_url}...")
+        urllib.request.urlretrieve(pbf_url, str(pbf_path))
+
+        print(f"Building {db_path}...")
+        conn = init_db(db_path, region_id, name, pbf_url)
+        handler = RoadHandler(conn)
+        handler.apply_file(str(pbf_path), locations=True)
+        handler.flush()
+        conn.commit()
+        conn.close()
+
+        size_bytes = db_path.stat().st_size
+        manifest_regions.append(
+            {
+                "id": region_id,
+                "name": name,
+                "file": db_filename,
+                "size_bytes": size_bytes,
+            }
+        )
+        print(f"Done: {db_filename} ({size_bytes} bytes)")
+
+    manifest_path = out_dir / "manifest.json"
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "release_tag": os.environ.get("RELEASE_TAG", "latest"),
+                "regions": manifest_regions,
+            },
+            f,
+            indent=2,
+            ensure_ascii=False,
+        )
+    print(f"Generated {manifest_path}")
+
+
+if __name__ == "__main__":
+    main()
