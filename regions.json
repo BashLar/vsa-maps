@@ -4,5 +4,11 @@
     "country": "France",
     "name": "Bretagne",
     "pbf_url": "https://download.geofabrik.de/europe/france/bretagne-latest.osm.pbf"
+  },
+  {
+    "id": "fr-pays-de-la-loire",
+    "country": "France",
+    "name": "Pays de la Loire",
+    "pbf_url": "https://download.geofabrik.de/europe/france/pays-de-la-loire-latest.osm.pbf"
   }
 ]
