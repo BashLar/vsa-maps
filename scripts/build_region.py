@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -23,6 +24,21 @@ def parse_maxspeed(value: str):
     if "mph" in s:
         speed = round(speed * 1.60934)
     return speed if 5 <= speed <= 200 else None
+
+
+def download_file(url: str, dest: Path):
+    cmd = [
+        "curl",
+        "-4",
+        "-f",
+        "-L",
+        "--retry", "5",
+        "--retry-delay", "5",
+        "--retry-all-errors",
+        "-o", str(dest),
+        url,
+    ]
+    subprocess.run(cmd, check=True)
 
 
 class RoadHandler(osmium.SimpleHandler):
@@ -140,6 +156,26 @@ def init_db(db_path: Path, region_id: str, region_name: str, pbf_url: str) -> sq
     return conn
 
 
+def compute_and_store_bbox(conn: sqlite3.Connection):
+    cur = conn.cursor()
+    cur.execute("SELECT MIN(min_lat), MAX(max_lat), MIN(min_lon), MAX(max_lon) FROM road_rtree;")
+    row = cur.fetchone()
+    if not row or any(v is None for v in row):
+        return None
+    bbox = {
+        "min_lat": round(float(row[0]), 6),
+        "max_lat": round(float(row[1]), 6),
+        "min_lon": round(float(row[2]), 6),
+        "max_lon": round(float(row[3]), 6),
+    }
+    cur.executemany(
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+        [(k, str(v)) for k, v in bbox.items()],
+    )
+    conn.commit()
+    return bbox
+
+
 def load_existing_manifest(repo: str, release_tag: str) -> dict:
     if not repo:
         return {}
@@ -190,24 +226,29 @@ def main():
         db_path = out_dir / db_filename
 
         print(f"Downloading {name} from {pbf_url}...")
-        urllib.request.urlretrieve(pbf_url, str(pbf_path))
+        download_file(pbf_url, pbf_path)
 
         print(f"Building {db_path}...")
         conn = init_db(db_path, region_id, name, pbf_url)
         handler = RoadHandler(conn)
         handler.apply_file(str(pbf_path), locations=True)
         handler.flush()
+        bbox = compute_and_store_bbox(conn)
         conn.commit()
         conn.close()
 
         size_bytes = db_path.stat().st_size
-        manifest_map[region_id] = {
+        entry = {
             "id": region_id,
             "name": name,
             "file": db_filename,
             "size_bytes": size_bytes,
         }
-        print(f"Done: {db_filename} ({size_bytes} bytes)")
+        if bbox:
+            entry["bbox"] = bbox
+
+        manifest_map[region_id] = entry
+        print(f"Done: {db_filename} ({size_bytes} bytes, bbox={bbox})")
 
     manifest_path = out_dir / "manifest.json"
     with open(manifest_path, "w", encoding="utf-8") as f:
