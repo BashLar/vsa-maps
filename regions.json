@@ -10,5 +10,11 @@
     "country": "France",
     "name": "Pays de la Loire",
     "pbf_url": "https://download.geofabrik.de/europe/france/pays-de-la-loire-latest.osm.pbf"
+  },
+  {
+    "id": "ma-maroc",
+    "country": "Maroc",
+    "name": "Maroc",
+    "pbf_url": "https://download.geofabrik.de/africa/morocco-latest.osm.pbf"
   }
 ]
