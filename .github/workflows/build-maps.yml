@@ -2,6 +2,12 @@ name: Build Regional Map Databases
 
 on:
   workflow_dispatch:
+    inputs:
+      region:
+        description: "ID de la région à reconstruire (laisser vide pour toutes)"
+        required: false
+        default: ""
+        type: string
   schedule:
     - cron: "0 3 1 * *"
 
@@ -29,6 +35,8 @@ jobs:
       - name: Build .db3 files and manifest.json
         env:
           RELEASE_TAG: latest
+          TARGET_REGION: ${{ inputs.region }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python scripts/build_region.py regions.json dist
 
