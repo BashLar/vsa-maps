@@ -1,0 +1,8 @@
+[
+  {
+    "id": "fr-bretagne",
+    "country": "France",
+    "name": "Bretagne",
+    "pbf_url": "https://download.geofabrik.de/europe/france/bretagne-latest.osm.pbf"
+  }
+]
