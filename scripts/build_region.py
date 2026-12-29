@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -139,6 +140,18 @@ def init_db(db_path: Path, region_id: str, region_name: str, pbf_url: str) -> sq
     return conn
 
 
+def load_existing_manifest(repo: str, release_tag: str) -> dict:
+    if not repo:
+        return {}
+    url = f"https://github.com/{repo}/releases/download/{release_tag}/manifest.json"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return {r["id"]: r for r in data.get("regions", []) if "id" in r}
+    except (urllib.error.URLError, json.JSONDecodeError):
+        return {}
+
+
 def main():
     if len(sys.argv) < 3:
         print("Usage: python scripts/build_region.py regions.json dist")
@@ -153,10 +166,22 @@ def main():
     with open(regions_file, "r", encoding="utf-8") as f:
         config = json.load(f)
 
-    regions = config["regions"] if isinstance(config, dict) and "regions" in config else config
-    manifest_regions = []
+    all_regions = config["regions"] if isinstance(config, dict) and "regions" in config else config
+    target_region = os.environ.get("TARGET_REGION", "").strip()
+    release_tag = os.environ.get("RELEASE_TAG", "latest")
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
 
-    for r in regions:
+    if target_region:
+        regions_to_build = [r for r in all_regions if r.get("id") == target_region]
+        if not regions_to_build:
+            print(f"Error: region id '{target_region}' not found in {regions_file}")
+            sys.exit(1)
+        manifest_map = load_existing_manifest(repo, release_tag)
+    else:
+        regions_to_build = all_regions
+        manifest_map = {}
+
+    for r in regions_to_build:
         region_id = r["id"]
         name = r.get("name", region_id)
         pbf_url = r["pbf_url"]
@@ -176,22 +201,20 @@ def main():
         conn.close()
 
         size_bytes = db_path.stat().st_size
-        manifest_regions.append(
-            {
-                "id": region_id,
-                "name": name,
-                "file": db_filename,
-                "size_bytes": size_bytes,
-            }
-        )
+        manifest_map[region_id] = {
+            "id": region_id,
+            "name": name,
+            "file": db_filename,
+            "size_bytes": size_bytes,
+        }
         print(f"Done: {db_filename} ({size_bytes} bytes)")
 
     manifest_path = out_dir / "manifest.json"
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(
             {
-                "release_tag": os.environ.get("RELEASE_TAG", "latest"),
-                "regions": manifest_regions,
+                "release_tag": release_tag,
+                "regions": list(manifest_map.values()),
             },
             f,
             indent=2,
